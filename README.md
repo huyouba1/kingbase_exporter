@@ -45,7 +45,7 @@ go build -o kingbase_exporter
 参数说明：
 *   `--web.listen-address`: 监听地址，默认 `:9300`。
 *   `--web.telemetry-path`: 指标路径，默认 `/metrics`。
-*   `--kingbase.dsn`: KES DSN。推荐使用具备 `SUPERUSER` 或 `pg_monitor` / KES 对应只读监控角色的账号，以便读取所有系统视图与 OS 级视图。
+*   `--kingbase.dsn`: KES DSN。**生产环境必须使用只读监控账号**（非超级用户），创建与授权方式见下方 [监控账号授权](#监控账号授权只读用户) 章节。该账号需能读取 `sys_stat_*`、`sys_locks`、`sys_settings` 系列视图以及 OS 级视图。
 
 ### Prometheus 配置示例
 
@@ -279,7 +279,138 @@ scrape_configs:
     -   `get_license_validdays()`（授权有效期）
     -   `sys_os_usage` / `sys_memory_usage` / `sys_disk_usage`（KES 专有 OS 指标视图，可能需要超级用户权限或启用对应组件）
 4.  **移除的旧字段**：KES V9 不再使用 `sys_stat_activity.waiting` 列（PG 也在新版本中删除），因此 `kingbase_connections_waiting` 改为基于 `wait_event IS NOT NULL AND state <> 'idle'` 判定。
-5.  **账号权限建议**：推荐使用 `SYSTEM`（超级用户）测试；生产上授予与 `pg_monitor` 等效的 KES 角色，确保能读 `sys_stat_*`、`sys_locks`、`sys_settings`、以及 OS 级视图。
+5.  **账号权限建议**：详见下方 [监控账号授权](#监控账号授权只读用户) 章节。
+
+---
+
+## 监控账号授权（只读用户）
+
+> **依据**：金仓官方文档《安全管理指南》3.1.5.1 预定义角色 / 3.3.4.3 管理视图权限，以及金仓官方技术文档明确说明 —— **KingbaseES V9 的 `sys_` 前缀统计视图默认对普通用户不可见，必须由超级用户显式 `GRANT SELECT`**。
+
+生产环境严禁使用 `SYSTEM` / 超级用户作为 exporter 连接账号。请用超级用户登录后执行下方脚本，创建一个**只读监控账号** `kb_monitor`。
+
+### 方式 A：使用预定义角色（推荐，KES V9 支持）
+
+若你的 KES 版本支持 PG 兼容的预定义角色（`pg_monitor` / `pg_read_all_stats`），可一步到位授权所有统计视图：
+
+```sql
+-- 以 SYSTEM 或 sysdba 超级用户登录执行
+CREATE USER kb_monitor WITH PASSWORD '请替换为强密码';
+
+-- 授予监控预定义角色（自动包含 sys_stat_* / sys_locks / sys_settings 的 SELECT 权限）
+GRANT pg_monitor TO kb_monitor;
+
+-- 允许连接目标数据库（替换 TEST 为实际库名）
+GRANT CONNECT ON DATABASE TEST TO kb_monitor;
+
+-- 双重只读保护：会话级强制只读事务，防止误写
+ALTER USER kb_monitor SET default_transaction_read_only = on;
+```
+
+> 若 `GRANT pg_monitor TO kb_monitor;` 报错「role does not exist」，说明当前 KES 版本未启用 PG 兼容预定义角色，请改用下方方式 B。
+
+### 方式 B：逐视图显式授权（兼容所有 KES 版本）
+
+适用于未启用预定义角色、或需要精确最小权限的场景。覆盖本 exporter 用到的 **14 个视图 + 3 个函数**：
+
+```sql
+-- ============ 1. 创建只读监控用户 ============
+-- 以 SYSTEM 超级用户登录执行
+CREATE USER kb_monitor WITH PASSWORD '请替换为强密码';
+
+-- 会话强制只读（双重保险，即便拿到权限也无法 DML/DDL）
+ALTER USER kb_monitor SET default_transaction_read_only = on;
+
+-- ============ 2. 授予目标库连接权限 ============
+-- 替换 TEST 为 exporter 实际监控的库名；多库则重复执行
+GRANT CONNECT ON DATABASE TEST TO kb_monitor;
+
+-- 切换到目标库（ksql 用 \c，图形工具需重新连接该库）
+\c TEST
+
+-- 允许访问 sys_catalog 模式（所有 sys_ 系统视图所在 schema）
+GRANT USAGE ON SCHEMA sys_catalog TO kb_monitor;
+
+-- ============ 3. 基础统计视图（必须，对应 exporter 核心指标） ============
+GRANT SELECT ON sys_stat_activity    TO kb_monitor;  -- 会话/连接
+GRANT SELECT ON sys_stat_database    TO kb_monitor;  -- 事务/缓存/死锁
+GRANT SELECT ON sys_stat_user_tables TO kb_monitor;  -- DML/扫描/死元组
+GRANT SELECT ON sys_stat_bgwriter    TO kb_monitor;  -- WAL/检查点/BgWriter
+GRANT SELECT ON sys_database         TO kb_monitor;  -- 数据库列表
+GRANT SELECT ON sys_tablespace       TO kb_monitor;  -- 表空间列表
+GRANT SELECT ON sys_locks            TO kb_monitor;  -- 锁等待
+GRANT SELECT ON sys_settings         TO kb_monitor;  -- 配置项（max_connections 等）
+
+-- ============ 4. 可选视图（视图不存在时 exporter 自动跳过，不影响采集） ============
+-- 归档进程（主节点）
+GRANT SELECT ON sys_stat_archiver      TO kb_monitor;
+-- 主备复制延迟（主节点）
+GRANT SELECT ON sys_stat_replication   TO kb_monitor;
+-- 表空间 IO 统计（KES V9 专有，部分版本/插件才存在）
+GRANT SELECT ON sys_tablespace_io_stats TO kb_monitor;
+
+-- ============ 5. KES 专有 OS 级视图（可选，可能需要超级用户或启用组件） ============
+GRANT SELECT ON sys_os_usage     TO kb_monitor;  -- CPU 使用率
+GRANT SELECT ON sys_memory_usage TO kb_monitor;  -- 内存使用率
+GRANT SELECT ON sys_disk_usage   TO kb_monitor;  -- 磁盘吞吐/延迟
+
+-- ============ 6. 函数执行权限 ============
+-- 大小函数（KES 官方运维推荐的 PG 兼容函数名）
+GRANT EXECUTE ON FUNCTION pg_database_size(name)      TO kb_monitor;
+GRANT EXECUTE ON FUNCTION pg_tablespace_size(name)    TO kb_monitor;
+-- 授权剩余天数（KES 专有，函数不存在时 exporter 自动跳过）
+GRANT EXECUTE ON FUNCTION get_license_validdays()     TO kb_monitor;
+```
+
+> **说明**：
+> - 步骤 4 / 5 / 6 中若某个视图或函数在你的 KES 版本中不存在，对应 `GRANT` 语句会报 `does not exist` 错误，**直接忽略该条即可**，exporter 运行时会自动降级跳过。
+> - `GRANT SELECT ON ALL TABLES IN SCHEMA sys_catalog TO kb_monitor;` 也是一种批量写法，但会授予所有系统视图的查询权，权限范围偏大，**不推荐**用于生产最小权限场景。
+
+### 验证授权
+
+用 `kb_monitor` 登录目标库，执行以下验证（应全部返回数据，无权限报错）：
+
+```sql
+-- 以 kb_monitor 登录
+\c TEST kb_monitor
+
+-- 验证核心视图可读
+SELECT count(*) FROM sys_stat_activity;
+SELECT count(*) FROM sys_stat_database;
+SELECT count(*) FROM sys_locks;
+SELECT name, setting FROM sys_settings WHERE name = 'max_connections';
+
+-- 验证大小函数可执行
+SELECT pg_database_size(current_database());
+
+-- 验证只读保护生效（应报错：cannot execute INSERT in a read-only transaction）
+INSERT INTO pg_database(datname) VALUES ('test_readonly');
+```
+
+### pg_hba.conf 网络层加固（可选，生产建议）
+
+在数据库服务器的 `data/pg_hba.conf` 中限制 `kb_monitor` 仅允许监控服务器 IP 连接，避免账号泄露后被任意主机利用：
+
+```ini
+# 仅允许 192.168.1.100 的监控服务器以 kb_monitor 身份连接
+host    all    kb_monitor    192.168.1.100/32    scram-sha-256
+```
+
+修改后重载配置生效（无需重启实例）：
+
+```sql
+SELECT sys_reload_conf();
+```
+
+### DSN 配置示例
+
+授权完成后，exporter 启动参数使用只读账号：
+
+```bash
+./kingbase_exporter \
+  --web.listen-address=":9300" \
+  --kingbase.dsn="host=192.168.1.100 port=54321 user=kb_monitor password=强密码 dbname=TEST sslmode=disable"
+```
 
 ## 许可证
 
