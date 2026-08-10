@@ -1,3 +1,5 @@
 bin/
 kingbase_exporter
 kingbase-exporter
+.trae/
+.idea/

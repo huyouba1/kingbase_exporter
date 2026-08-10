@@ -2,27 +2,27 @@
 
 ## 简介
 
-KingBase8 Prometheus Exporter 是一个使用 Go 语言编写的应用程序，用于收集 **KingbaseES V9（V9R1C10 及以上）** 数据库的性能与状态指标，并以 Prometheus 可识别的格式暴露。
+KingBase8 Prometheus Exporter 是一个使用 Go 语言编写的应用程序，用于收集 **KingbaseES V8 / V9（含 V9R1C10）** 数据库的性能与状态指标，并以 Prometheus 可识别的格式暴露。
 
-本项目 **严格对齐金仓官方文档（KES V9R1C10 参考手册 / 动态性能视图章节）**：
-- 优先使用 KES 原生 `sys_*` 系列统计视图（`sys_stat_database`、`sys_stat_activity`、`sys_stat_user_tables`、`sys_stat_bgwriter`、`sys_stat_archiver`、`sys_stat_replication`、`sys_locks`、`sys_settings`、`sys_tablespace`、`sys_database`）。
-- **KES 专有的 OS 级指标视图**：`sys_os_usage`（CPU）、`sys_memory_usage`（内存）、`sys_disk_usage`（磁盘吞吐+延迟）、`sys_tablespace_io_stats`（表空间 IO）、`get_license_validdays()`（授权剩余天数）。
-- 对可能不存在的专有视图（低版本 / 未启用插件），采用「**失败降级为 Info 日志并跳过**」的策略，不影响其它通用指标的采集。
+本项目按金仓官方文档中的系统统计视图和函数实现：
+- 优先使用 KES 原生 `sys_*` 系列统计视图（`sys_stat_database`、`sys_stat_activity`、`sys_stat_user_tables`、`sys_stat_bgwriter`、`sys_stat_archiver`、`sys_stat_replication`、`sys_locks`、`sys_settings`、`sys_tablespace`、`sys_database`）—— V8R6+ 与 V9 通用。
+- **授权有效期** `get_license_validdays()`：V8/V9 通用（V8 官方 FAQ 文档明确支持，返回 -2 表示永久 license）。
+- 对可能不存在的可选视图或函数，采用「失败降级为 Info 日志并跳过」的策略，不影响其它通用指标的采集。
 - 函数名方面保留 KES 兼容 PG 的通用写法：`pg_database_size()`、`pg_tablespace_size()`（已在官方运维 SQL 汇总中确认可用）。
-- **不再使用 PG 旧版已移除的 `waiting` 列**，改用 `wait_event IS NOT NULL` 判定等待中的连接。
+- **不再使用 PG 旧版已移除的 `waiting` 列**，改用 `wait_event IS NOT NULL` 判定等待中的连接（V8R6 基于 PG 9.6 内核，已支持 `wait_event`）。
 
 ## 特性
 
 *   **Go 语言实现**：性能高，部署简单，无外部依赖。
 *   **Prometheus 标准**：暴露 `/metrics` 接口，符合 Prometheus 数据模型。
-*   **对齐官方文档**：全部视图 / 字段均以 KES V9R1C10 官方文档为准。
-*   **覆盖全面**：连接 / 会话、事务 / 缓存命中率（含单库维度）、数据库 & 表空间大小 / IO、扫描方式 / 死锁 / 锁、DML 行数 / 死元组、排序 & 临时文件、WAL/检查点、**归档进程**、**主备复制延迟**、**授权有效期**、**KES 专有 OS 级 CPU/内存/磁盘**。
+*   **对齐官方文档**：核心视图与字段以 KES V9R1C10 官方参考手册为准。
+*   **覆盖全面**：连接 / 会话、事务 / 缓存命中率（含单库维度）、数据库与表空间大小、扫描方式 / 死锁 / 锁、DML 行数 / 死元组、临时文件、WAL/检查点、归档进程、主备复制延迟和授权有效期。
 *   **多维度标签**：`datname`、`state`、`tablespace`、`pid`/`usename`/`application_name`/`client_addr`/`state`/`sync_state`（复制）。
 *   **优雅降级**：对可选视图/函数的缺失，输出 Info 级日志后跳过，不中断整体采集。
 
 ## 依赖
 
-*   Go 1.22 或更高版本
+*   Go 1.23 或更高版本
 *   KingbaseES V8 / V9 数据库实例（推荐 V9R1C10）
 *   KingbaseES Go 驱动 (`gitea.com/kingbase/gokb`)
 
@@ -39,13 +39,13 @@ go build -o kingbase_exporter
 ```bash
 ./kingbase_exporter \
   --web.listen-address=":9300" \
-  --kingbase.dsn="host=127.0.0.1 port=54321 user=SYSTEM password=123456 dbname=TEST sslmode=disable"
+  --kingbase.dsn="host=127.0.0.1 port=54321 user=kb_monitor password=强密码 dbname=TEST sslmode=disable"
 ```
 
 参数说明：
 *   `--web.listen-address`: 监听地址，默认 `:9300`。
 *   `--web.telemetry-path`: 指标路径，默认 `/metrics`。
-*   `--kingbase.dsn`: KES DSN。**生产环境必须使用只读监控账号**（非超级用户），创建与授权方式见下方 [监控账号授权](#监控账号授权只读用户) 章节。该账号需能读取 `sys_stat_*`、`sys_locks`、`sys_settings` 系列视图以及 OS 级视图。
+*   `--kingbase.dsn`: 必填的 KES DSN。生产环境应使用只读监控账号，创建与授权方式见下方 [监控账号授权](#监控账号授权只读用户) 章节。
 
 ### Prometheus 配置示例
 
@@ -111,29 +111,16 @@ scrape_configs:
 | `kingbase_db_deadlocks_total` | Counter | 死锁次数 |
 | `kingbase_db_temp_files_total` | Counter | 临时文件个数 |
 | `kingbase_db_temp_bytes_total` | Counter | 临时文件字节数 |
-| `kingbase_db_sorts_total` | Counter | 排序次数 |
-| `kingbase_db_sort_rows_total` | Counter | 排序行数 |
 
 ---
 
-### 4. 数据库 / 表空间大小（`pg_database_size` / `pg_tablespace_size`）+ 表空间 IO
+### 4. 数据库 / 表空间大小（`pg_database_size` / `pg_tablespace_size`）
 
 | 指标 | 类型 | 标签 | 描述 |
 | :--- | :--- | :--- | :--- |
-| `kingbase_cluster_size_bytes` | Gauge | - | 实例总大小 = `sum(pg_database_size(datname))` |
+| `kingbase_cluster_size_bytes` | Gauge | - | 监控账号有权限读取的数据库大小之和 |
 | `kingbase_database_size_bytes` | Gauge | `datname` | 单库大小（字节） |
 | `kingbase_tablespace_size_bytes` | Gauge | `tablespace` | 表空间大小（字节） |
-
-#### KES 专有的 `sys_tablespace_io_stats`（若视图不存在则跳过）
-
-| 指标 | 类型 | 标签 | 描述 |
-| :--- | :--- | :--- | :--- |
-| `kingbase_tablespace_reads_total` | Counter | `tablespace` | 表空间累计读次数 |
-| `kingbase_tablespace_writes_total` | Counter | `tablespace` | 表空间累计写次数 |
-| `kingbase_tablespace_read_bytes_total` | Counter | `tablespace` | 表空间累计读字节数 |
-| `kingbase_tablespace_write_bytes_total` | Counter | `tablespace` | 表空间累计写字节数 |
-
----
 
 ### 5. 查询性能：扫描方式 / 死锁 / 锁
 
@@ -161,12 +148,10 @@ scrape_configs:
 
 ---
 
-### 7. 排序 & 临时文件（跨库汇总自 `sys_stat_database.sorts/sort_rows/temp_*`）
+### 7. 临时文件（跨库汇总自 `sys_stat_database.temp_*`）
 
 | 指标 | 类型 | 描述 |
 | :--- | :--- | :--- |
-| `kingbase_sorts_total` | Counter | 排序操作次数 |
-| `kingbase_sort_rows_total` | Counter | 排序总行数 |
 | `kingbase_temp_files_total` | Counter | 临时文件创建总数（work_mem 不够时产生磁盘排序/Hash） |
 | `kingbase_temp_bytes_total` | Counter | 临时文件写入总字节数 |
 
@@ -211,41 +196,11 @@ scrape_configs:
 
 ---
 
-### 11. 授权有效期（KES 专有 `get_license_validdays()`，若函数不可用则跳过）
+### 11. 授权有效期（`get_license_validdays()`，V8/V9 通用，若函数不可用则跳过）
 
 | 指标 | 类型 | 描述 |
 | :--- | :--- | :--- |
 | `kingbase_license_valid_days` | Gauge | 授权剩余天数（负值=已过期） |
-
----
-
-### 12. KES 专有 OS 级指标（`sys_os_usage` / `sys_memory_usage` / `sys_disk_usage`，若视图不可用则跳过）
-
-#### CPU
-
-| 指标 | 类型 | 描述 |
-| :--- | :--- | :--- |
-| `kingbase_os_cpu_usage_percent` | Gauge | 系统总 CPU 使用率 % |
-| `kingbase_os_cpu_user_percent` | Gauge | 用户态 CPU % |
-| `kingbase_os_cpu_system_percent` | Gauge | 内核态 CPU % |
-
-#### 内存
-
-| 指标 | 类型 | 描述 |
-| :--- | :--- | :--- |
-| `kingbase_os_memory_total_bytes` | Gauge | 系统总内存（字节） |
-| `kingbase_os_memory_used_bytes` | Gauge | 已用内存（字节） |
-| `kingbase_os_memory_free_bytes` | Gauge | 空闲内存（字节） |
-| `kingbase_os_memory_usage_percent` | Gauge | 内存使用率 %（自动计算） |
-
-#### 磁盘 I/O 全局汇总
-
-| 指标 | 类型 | 描述 |
-| :--- | :--- | :--- |
-| `kingbase_os_disk_read_bytes_per_second` | Gauge | 当前磁盘读吞吐（B/s） |
-| `kingbase_os_disk_write_bytes_per_second` | Gauge | 当前磁盘写吞吐（B/s） |
-| `kingbase_os_disk_read_latency_ms` | Gauge | 当前磁盘读延迟（ms）→ >50ms 建议告警 |
-| `kingbase_os_disk_write_latency_ms` | Gauge | 当前磁盘写延迟（ms）→ >50ms 建议告警 |
 
 ---
 
@@ -262,24 +217,18 @@ scrape_configs:
 | `kingbase_archiver_failed_total`（增量） | 持续增加 | 归档失败，P1 |
 | `kingbase_replication_lag_replay_bytes` | `> 1024*1024*1024` | 复制回放延迟超 1GB |
 | `kingbase_license_valid_days` | `< 30` | 授权剩余不足 30 天 |
-| `kingbase_os_cpu_usage_percent` | `> 85` 持续 5min | CPU 压力 |
-| `kingbase_os_memory_usage_percent` | `> 90` | 内存压力（可能触发 swap） |
-| `kingbase_os_disk_read/write_latency_ms` | `> 50` | 磁盘 I/O 延迟恶化 |
 
 ---
 
 ## 说明与版本兼容
 
-1.  **视图命名规则**：KES 的统计视图全部使用 `sys_` 前缀（PG 兼容的 `pg_*` 视图在 KES 中通常也作为同义词存在，但本 exporter 统一使用官方文档推荐的 `sys_` 前缀）。
-2.  **大小函数保留 `pg_` 前缀**：`pg_database_size()` / `pg_tablespace_size()` 是 KES 官方运维 SQL 与官方示例中明确使用的兼容函数名，生产可用。
-3.  **可选视图降级策略**：以下指标为 KES V9 新版或需启用插件时才存在的视图，**采集失败会以 Info 日志输出并跳过，不影响其它通用指标**：
-    -   `sys_tablespace_io_stats`（表空间 IO 统计）
-    -   `sys_stat_archiver`（归档进程）
-    -   `sys_stat_replication`（主备复制 → 主节点上执行可见）
-    -   `get_license_validdays()`（授权有效期）
-    -   `sys_os_usage` / `sys_memory_usage` / `sys_disk_usage`（KES 专有 OS 指标视图，可能需要超级用户权限或启用对应组件）
-4.  **移除的旧字段**：KES V9 不再使用 `sys_stat_activity.waiting` 列（PG 也在新版本中删除），因此 `kingbase_connections_waiting` 改为基于 `wait_event IS NOT NULL AND state <> 'idle'` 判定。
-5.  **账号权限建议**：详见下方 [监控账号授权](#监控账号授权只读用户) 章节。
+1.  **V8 / V9 兼容性**：核心统计视图、`wait_event`、`sent_lsn`、`sys_wal_lsn_diff()` 和 `get_license_validdays()` 均按 KingbaseES V8/V9 官方文档实现。低版本缺少可选对象时自动跳过对应指标。
+2.  **视图命名规则**：KES 的统计视图全部使用 `sys_` 前缀（PG 兼容的 `pg_*` 视图在 KES 中通常也作为同义词存在，但本 exporter 统一使用官方文档推荐的 `sys_` 前缀）。
+3.  **大小函数保留 `pg_` 前缀**：`pg_database_size()` / `pg_tablespace_size()` 是 KES 官方运维 SQL 与官方示例中明确使用的兼容函数名，生产可用。
+4.  **可选对象降级策略**：`sys_stat_archiver`、`sys_stat_replication` 或 `get_license_validdays()` 不可用时，对应指标会跳过，核心采集不受影响。
+5.  **复制延迟**：使用官方文档中的 `sys_wal_lsn_diff()` 计算发送、写入、刷盘和回放位置之间的字节差。
+6.  **等待事件**：`kingbase_connections_waiting` 基于 `wait_event IS NOT NULL AND state <> 'idle'` 判定。
+7.  **账号权限建议**：详见下方 [监控账号授权](#监控账号授权只读用户) 章节。
 
 ---
 
@@ -289,16 +238,16 @@ scrape_configs:
 
 生产环境严禁使用 `SYSTEM` / 超级用户作为 exporter 连接账号。请用超级用户登录后执行下方脚本，创建一个**只读监控账号** `kb_monitor`。
 
-### 方式 A：使用预定义角色（推荐，KES V9 支持）
+### 方式 A：使用预定义角色（推荐，KES V8/V9 支持）
 
-若你的 KES 版本支持 PG 兼容的预定义角色（`pg_monitor` / `pg_read_all_stats`），可一步到位授权所有统计视图：
+KingbaseES 官方预定义角色 `sys_monitor` 包含 `sys_read_all_settings`、`sys_read_all_stats` 和 `sys_stat_scan_tables`，适合监控账号：
 
 ```sql
 -- 以 SYSTEM 或 sysdba 超级用户登录执行
 CREATE USER kb_monitor WITH PASSWORD '请替换为强密码';
 
--- 授予监控预定义角色（自动包含 sys_stat_* / sys_locks / sys_settings 的 SELECT 权限）
-GRANT pg_monitor TO kb_monitor;
+-- 授予官方监控角色
+GRANT sys_monitor TO kb_monitor;
 
 -- 允许连接目标数据库（替换 TEST 为实际库名）
 GRANT CONNECT ON DATABASE TEST TO kb_monitor;
@@ -307,11 +256,11 @@ GRANT CONNECT ON DATABASE TEST TO kb_monitor;
 ALTER USER kb_monitor SET default_transaction_read_only = on;
 ```
 
-> 若 `GRANT pg_monitor TO kb_monitor;` 报错「role does not exist」，说明当前 KES 版本未启用 PG 兼容预定义角色，请改用下方方式 B。
+> 若目标版本未提供 `sys_monitor`，改用下方方式 B，并为需要采集大小的数据库授予 `CONNECT` 权限。
 
 ### 方式 B：逐视图显式授权（兼容所有 KES 版本）
 
-适用于未启用预定义角色、或需要精确最小权限的场景。覆盖本 exporter 用到的 **14 个视图 + 3 个函数**：
+适用于未启用预定义角色、或需要精确最小权限的场景。覆盖本 exporter 使用的系统视图和函数：
 
 ```sql
 -- ============ 1. 创建只读监控用户 ============
@@ -346,15 +295,7 @@ GRANT SELECT ON sys_settings         TO kb_monitor;  -- 配置项（max_connecti
 GRANT SELECT ON sys_stat_archiver      TO kb_monitor;
 -- 主备复制延迟（主节点）
 GRANT SELECT ON sys_stat_replication   TO kb_monitor;
--- 表空间 IO 统计（KES V9 专有，部分版本/插件才存在）
-GRANT SELECT ON sys_tablespace_io_stats TO kb_monitor;
-
--- ============ 5. KES 专有 OS 级视图（可选，可能需要超级用户或启用组件） ============
-GRANT SELECT ON sys_os_usage     TO kb_monitor;  -- CPU 使用率
-GRANT SELECT ON sys_memory_usage TO kb_monitor;  -- 内存使用率
-GRANT SELECT ON sys_disk_usage   TO kb_monitor;  -- 磁盘吞吐/延迟
-
--- ============ 6. 函数执行权限 ============
+-- ============ 5. 函数执行权限 ============
 -- 大小函数（KES 官方运维推荐的 PG 兼容函数名）
 GRANT EXECUTE ON FUNCTION pg_database_size(name)      TO kb_monitor;
 GRANT EXECUTE ON FUNCTION pg_tablespace_size(name)    TO kb_monitor;
@@ -363,7 +304,7 @@ GRANT EXECUTE ON FUNCTION get_license_validdays()     TO kb_monitor;
 ```
 
 > **说明**：
-> - 步骤 4 / 5 / 6 中若某个视图或函数在你的 KES 版本中不存在，对应 `GRANT` 语句会报 `does not exist` 错误，**直接忽略该条即可**，exporter 运行时会自动降级跳过。
+> - 步骤 4 / 5 中若某个视图或函数在你的 KES 版本中不存在，对应 `GRANT` 语句会报 `does not exist` 错误，可跳过该条，exporter 运行时会跳过对应可选指标。
 > - `GRANT SELECT ON ALL TABLES IN SCHEMA sys_catalog TO kb_monitor;` 也是一种批量写法，但会授予所有系统视图的查询权，权限范围偏大，**不推荐**用于生产最小权限场景。
 
 ### 验证授权
