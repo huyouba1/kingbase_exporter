@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Verify
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Build release artifacts
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p dist package
+
+          while IFS=/ read -r goos goarch; do
+            package_name="kingbase_exporter_${VERSION#v}_${goos}_${goarch}"
+            package_dir="package/${package_name}"
+            binary_name="kingbase_exporter"
+
+            if [ "${goos}" = "windows" ]; then
+              binary_name="kingbase_exporter.exe"
+            fi
+
+            mkdir -p "${package_dir}"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" \
+              go build -trimpath -ldflags="-s -w" -o "${package_dir}/${binary_name}" .
+            cp README.md "${package_dir}/README.md"
+
+            if [ "${goos}" = "windows" ]; then
+              (cd package && zip -qr "../dist/${package_name}.zip" "${package_name}")
+            else
+              tar -C package -czf "dist/${package_name}.tar.gz" "${package_name}"
+            fi
+          done <<'TARGETS'
+          linux/amd64
+          linux/arm64
+          darwin/amd64
+          darwin/arm64
+          windows/amd64
+          TARGETS
+
+          sha256sum dist/* > dist/SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: kingbase_exporter-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --verify-tag \
+            --generate-notes \
+            --title "${GITHUB_REF_NAME}"
